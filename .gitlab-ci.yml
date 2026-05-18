@@ -1,0 +1,752 @@
+stages:
+  - iam_setup
+  - eks_resource_setup
+  - launch_template_setup
+  - node_group_setup
+  - karpenter_setup
+  - qdrant_deploy
+
+variables:
+  AWS_DEFAULT_REGION: "us-west-2"
+  ROLE_ARN: "arn:aws:iam::235546316205:role/GitlabRunnerRole"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  AWS_SECRET_ACCESS_KEY: ${AWS_ACCESS_SECRET}
+  TF_STATE_BUCKET: eks-resource-management-bucket
+  TF_STATE_LOCK_TABLE: eks_tf_state_table
+  AWS_MAX_ATTEMPTS: "40"
+  TF_HTTP_TIMEOUT: "120"
+  GRPC_GO_TIMEOUT: "0"
+  ECR_REGISTRY: "235546316205.dkr.ecr.us-west-2.amazonaws.com"
+  KARPENTER_VERSION: "1.5.0"    # pin here — bump explicitly after testing
+
+.aws_auth: &aws_auth
+  - apk add --no-cache curl jq python3 py3-pip
+  - python3 -m venv .venv
+  - source .venv/bin/activate
+  - pip install awscli
+  - aws configure set default.region $AWS_DEFAULT_REGION
+  - |
+    TEMP_ROLE=$(aws sts assume-role --role-arn "$ROLE_ARN" --role-session-name "GitLabSession")
+    export AWS_ACCESS_KEY_ID=$(echo $TEMP_ROLE     | jq -r .Credentials.AccessKeyId)
+    export AWS_SECRET_ACCESS_KEY=$(echo $TEMP_ROLE | jq -r .Credentials.SecretAccessKey)
+    export AWS_SESSION_TOKEN=$(echo $TEMP_ROLE     | jq -r .Credentials.SessionToken)
+  - aws configure set aws_access_key_id     "$AWS_ACCESS_KEY_ID"
+  - aws configure set aws_secret_access_key "$AWS_SECRET_ACCESS_KEY"
+  - aws configure set aws_session_token     "$AWS_SESSION_TOKEN"
+  - aws sts get-caller-identity
+  - rm -rf .git/shallow || true
+  - rm -f  .git/config.lock || true
+
+.open_eks: &open_eks
+  - |
+    echo "===== Opening EKS public endpoint ====="
+    CURRENT_PUBLIC=$(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+      --query 'cluster.resourcesVpcConfig.endpointPublicAccess' --output text)
+    echo "Current public access: ${CURRENT_PUBLIC}"
+
+    if [ "$CURRENT_PUBLIC" != "True" ] && [ "$CURRENT_PUBLIC" != "true" ]; then
+      echo "Current cluster status: $(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+        --query 'cluster.status' --output text)"
+      echo "Opening endpoint access (will trigger UPDATING status)..."
+      aws eks update-cluster-config \
+        --name "${CLUSTER_NAME}" \
+        --region "${AWS_DEFAULT_REGION}" \
+        --resources-vpc-config \
+          endpointPublicAccess=true,endpointPrivateAccess=true,publicAccessCidrs="0.0.0.0/0"
+
+      echo "Waiting for cluster to be ACTIVE..."
+      MAX_WAIT=600; INTERVAL=15; ELAPSED=0
+      while true; do
+        STATUS=$(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+          --query 'cluster.status' --output text 2>/dev/null || echo "UNKNOWN")
+        [ "$STATUS" = "ACTIVE" ] && break
+        [ "$ELAPSED" -ge "$MAX_WAIT" ] && { echo "ERROR: Cluster did not become ACTIVE within ${MAX_WAIT}s"; exit 1; }
+        echo "  status=${STATUS} elapsed=${ELAPSED}s — waiting..."
+        sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+      done
+      echo "Cluster is ACTIVE."
+    else
+      echo "Endpoint already public — no config change needed."
+    fi
+
+    EKS_ENDPOINT=$(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+      --query 'cluster.endpoint' --output text)
+    echo "EKS endpoint: ${EKS_ENDPOINT}"
+
+    echo "Testing endpoint reachability..."
+    MAX_WAIT=180; INTERVAL=15; ELAPSED=0; REACHABLE=false
+    while [ "$ELAPSED" -lt "$MAX_WAIT" ]; do
+      HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+        --max-time 10 "${EKS_ENDPOINT}/healthz" 2>/dev/null || echo "000")
+      if [ "$HTTP_CODE" = "200" ]; then
+        echo "EKS API reachable after ${ELAPSED}s (HTTP ${HTTP_CODE})"
+        REACHABLE=true; break
+      fi
+      echo "  Not reachable yet (HTTP ${HTTP_CODE}, elapsed ${ELAPSED}s)..."
+      sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+    done
+    [ "$REACHABLE" = "false" ] && { echo "ERROR: EKS endpoint not reachable after ${MAX_WAIT}s"; exit 1; }
+
+.close_eks: &close_eks
+  - |
+    echo "Closing EKS public endpoint..."
+    CURRENT_PUBLIC=$(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+      --query 'cluster.resourcesVpcConfig.endpointPublicAccess' \
+      --output text 2>/dev/null || echo "unknown")
+    if [ "$CURRENT_PUBLIC" = "True" ] || [ "$CURRENT_PUBLIC" = "true" ]; then
+      aws eks update-cluster-config \
+        --name "${CLUSTER_NAME}" \
+        --region "${AWS_DEFAULT_REGION}" \
+        --resources-vpc-config \
+          endpointPublicAccess=false,endpointPrivateAccess=true && \
+        echo "Public endpoint closed." || \
+        echo "WARNING: Failed to close — check AWS console."
+    else
+      echo "Public endpoint already closed."
+    fi
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 0 — IAM Roles
+# ═══════════════════════════════════════════════════════════════════════════════
+iam_roles_setup:
+  stage: iam_setup
+  timeout: 20m
+  tags:
+    - genai_runner
+  image:
+    name: hashicorp/terraform:light
+    entrypoint: ["/bin/sh", "-c"]
+  before_script: *aws_auth
+  script:
+    - cd qdrant_deployment/iam_roles
+    - terraform init
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=Qdrant-Deployment/iam_roles/terraform.tfstate"
+        -backend-config="region=${AWS_DEFAULT_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - terraform workspace select "${CI_COMMIT_REF_NAME}" || terraform workspace new "${CI_COMMIT_REF_NAME}"
+    - export TF_VAR_region="${AWS_DEFAULT_REGION}"
+    - export TF_VAR_environment="${CI_COMMIT_REF_NAME}"
+    - export TF_VAR_cluster_name="qdrant-${CI_COMMIT_REF_NAME}-EKS"
+    - export TF_VAR_account_id="$(aws sts get-caller-identity --query Account --output text)"
+    - terraform plan -out=tfplan
+    - terraform apply -auto-approve tfplan
+    - |
+      echo "Exporting IAM ARNs..."
+      echo "CLUSTER_ROLE_ARN=$(terraform output -raw cluster_role_arn)"                              >> ../../iam_outputs.env
+      echo "NODE_ROLE_ARN=$(terraform output -raw node_role_arn)"                                    >> ../../iam_outputs.env
+      echo "NODE_INSTANCE_PROFILE_ARN=$(terraform output -raw node_instance_profile_arn)"            >> ../../iam_outputs.env
+      echo "NODE_INSTANCE_PROFILE_NAME=$(terraform output -raw node_instance_profile_name)"          >> ../../iam_outputs.env
+      echo "VPC_CNI_ROLE_ARN=$(terraform output -raw vpc_cni_role_arn)"                              >> ../../iam_outputs.env
+      echo "ALB_CONTROLLER_ROLE_ARN=$(terraform output -raw alb_controller_role_arn)"                >> ../../iam_outputs.env
+      echo "EBS_CSI_ROLE_ARN=$(terraform output -raw ebs_csi_role_arn)"                              >> ../../iam_outputs.env
+      echo "CLOUDWATCH_ROLE_ARN=$(terraform output -raw cloudwatch_role_arn)"                        >> ../../iam_outputs.env
+      echo "KARPENTER_CONTROLLER_ROLE_ARN=$(terraform output -raw karpenter_controller_role_arn)"    >> ../../iam_outputs.env
+      echo "KARPENTER_NODE_ROLE_ARN=$(terraform output -raw karpenter_node_role_arn)"                >> ../../iam_outputs.env
+      echo "KARPENTER_NODE_INSTANCE_PROFILE=$(terraform output -raw karpenter_node_instance_profile_name)" >> ../../iam_outputs.env
+      cat ../../iam_outputs.env
+  artifacts:
+    reports:
+      dotenv: iam_outputs.env
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 1 — EKS Cluster
+# ═══════════════════════════════════════════════════════════════════════════════
+eks_cluster_creation:
+  stage: eks_resource_setup
+  timeout: 45m
+  tags:
+    - genai_runner
+  image:
+    name: hashicorp/terraform:light
+    entrypoint: ["/bin/sh", "-c"]
+  needs:
+    - job: iam_roles_setup
+      artifacts: true
+  before_script: *aws_auth
+  script:
+    - cd qdrant_deployment/eks_cluster
+    - terraform init
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=Qdrant-Deployment/eks_cluster/terraform.tfstate"
+        -backend-config="region=${AWS_DEFAULT_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - terraform workspace select "${CI_COMMIT_REF_NAME}" || terraform workspace new "${CI_COMMIT_REF_NAME}"
+    - |
+      [ -z "$CLUSTER_ROLE_ARN" ] || [ -z "$VPC_CNI_ROLE_ARN" ] && \
+        { echo "ERROR: Missing IAM ARNs from iam_roles_setup"; exit 1; }
+    - export TF_VAR_region="${AWS_DEFAULT_REGION}"
+    - export TF_VAR_environment="${CI_COMMIT_REF_NAME}"
+    - export TF_VAR_cluster_name="qdrant-${CI_COMMIT_REF_NAME}-EKS"
+    - export CLUSTER_NAME="${TF_VAR_cluster_name}"
+    - export TF_VAR_cluster_role_arn="${CLUSTER_ROLE_ARN}"
+    - export TF_VAR_vpc_cni_role_arn="${VPC_CNI_ROLE_ARN}"
+    - export TF_VAR_karpenter_controller_role_arn="${KARPENTER_CONTROLLER_ROLE_ARN}"
+    - |
+      import_if_missing() {
+        TF_RESOURCE="$1"; IMPORT_ID="$2"; DESCRIPTION="$3"
+        if terraform state list "$TF_RESOURCE" >/dev/null 2>&1; then
+          echo "[$DESCRIPTION] Already in state — skipping."
+          return 0
+        fi
+        if [ -z "$IMPORT_ID" ] || [ "$IMPORT_ID" = "NOT_FOUND" ] || [ "$IMPORT_ID" = "None" ]; then
+          echo "[$DESCRIPTION] Not found in AWS — will be created."
+          return 0
+        fi
+        echo "[$DESCRIPTION] Importing: $IMPORT_ID"
+        if terraform import "$TF_RESOURCE" "$IMPORT_ID"; then
+          echo "[$DESCRIPTION] Import SUCCESS."
+        else
+          echo "[$DESCRIPTION] Import FAILED — aborting."
+          exit 1
+        fi
+      }
+
+      CLUSTER_STATUS=$(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+        --query "cluster.status" --output text 2>/dev/null || echo "NOT_FOUND")
+      echo "Cluster status: $CLUSTER_STATUS"
+
+      if [ "$CLUSTER_STATUS" != "NOT_FOUND" ]; then
+        import_if_missing "aws_eks_cluster.qdrant_cluster" "${CLUSTER_NAME}" "EKS Cluster"
+        import_if_missing "aws_eks_addon.kube_proxy" "${CLUSTER_NAME}:kube-proxy" "Add-on: kube-proxy"
+
+        VPC_CNI_ASSOC_ID=$(aws eks list-pod-identity-associations \
+          --cluster-name "${CLUSTER_NAME}" \
+          --namespace kube-system \
+          --service-account aws-node \
+          --query "associations[0].associationId" \
+          --output text 2>/dev/null || echo "NOT_FOUND")
+        import_if_missing \
+          "aws_eks_pod_identity_association.vpc_cni" \
+          "${CLUSTER_NAME},${VPC_CNI_ASSOC_ID}" \
+          "Pod Identity: vpc-cni"
+
+        VPC_CNI_STATUS=$(aws eks describe-addon \
+          --cluster-name "${CLUSTER_NAME}" --addon-name vpc-cni \
+          --query "addon.status" --output text 2>/dev/null || echo "NOT_FOUND")
+        if [ "$VPC_CNI_STATUS" != "NOT_FOUND" ]; then
+          import_if_missing "aws_eks_addon.vpc_cni" "${CLUSTER_NAME}:vpc-cni" "Add-on: vpc-cni"
+        fi
+
+        OIDC_ISSUER=$(aws eks describe-cluster --name "${CLUSTER_NAME}" \
+          --query "cluster.identity.oidc.issuer" --output text 2>/dev/null || echo "NOT_FOUND")
+        if [ "$OIDC_ISSUER" != "NOT_FOUND" ] && [ "$OIDC_ISSUER" != "None" ]; then
+          OIDC_URL=$(echo "$OIDC_ISSUER" | sed 's|https://||')
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          OIDC_ARN="arn:aws:iam::${ACCOUNT_ID}:oidc-provider/${OIDC_URL}"
+          OIDC_EXISTS=$(aws iam get-open-id-connect-provider \
+            --open-id-connect-provider-arn "$OIDC_ARN" \
+            --query "Url" --output text 2>/dev/null || echo "NOT_FOUND")
+          if [ "$OIDC_EXISTS" != "NOT_FOUND" ]; then
+            import_if_missing "aws_iam_openid_connect_provider.eks_oidc" "$OIDC_ARN" "OIDC Provider"
+          fi
+        fi
+
+        KARP_ASSOC_ID=$(aws eks list-pod-identity-associations \
+          --cluster-name "${CLUSTER_NAME}" \
+          --namespace kube-system \
+          --service-account karpenter \
+          --query "associations[0].associationId" \
+          --output text 2>/dev/null || echo "NOT_FOUND")
+        import_if_missing \
+          "aws_eks_pod_identity_association.karpenter_controller" \
+          "${CLUSTER_NAME},${KARP_ASSOC_ID}" \
+          "Pod Identity: karpenter"
+      fi
+    - terraform plan -out=tfplan
+    - |
+      DESTROY_COUNT=$(terraform show -json tfplan | jq '[.resource_changes[]? | select(.type == "aws_eks_cluster") | select(.change.actions | contains(["delete"]))] | length')
+      [ "$DESTROY_COUNT" -gt 0 ] && { echo "ABORTED — cluster destroy blocked"; exit 1; }
+    - terraform apply -auto-approve tfplan
+    - |
+      echo "EKS_ENDPOINT=$(terraform output -raw cluster_endpoint)"             >> ../../eks_outputs.env
+      echo "EKS_CA=$(terraform output -raw cluster_certificate_authority)"      >> ../../eks_outputs.env
+      echo "CLUSTER_NAME=$(terraform output -raw cluster_name)"                 >> ../../eks_outputs.env
+      echo "CLUSTER_OIDC=$(terraform output -raw cluster_oidc_issuer)"          >> ../../eks_outputs.env
+  artifacts:
+    reports:
+      dotenv: eks_outputs.env
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 2 — Launch Template
+# ═══════════════════════════════════════════════════════════════════════════════
+launch_template_creation:
+  stage: launch_template_setup
+  timeout: 30m
+  tags:
+    - genai_runner
+  image:
+    name: hashicorp/terraform:light
+    entrypoint: ["/bin/sh", "-c"]
+  needs:
+    - job: iam_roles_setup
+      artifacts: true
+    - job: eks_cluster_creation
+      artifacts: true
+  before_script: *aws_auth
+  script:
+    - cd qdrant_deployment/launch_template
+    - terraform init
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=Qdrant-Deployment/launch_template/terraform.tfstate"
+        -backend-config="region=${AWS_DEFAULT_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - terraform workspace select "${CI_COMMIT_REF_NAME}" || terraform workspace new "${CI_COMMIT_REF_NAME}"
+    - |
+      [ -z "$EKS_ENDPOINT" ] || [ -z "$EKS_CA" ] || [ -z "$CLUSTER_NAME" ] || \
+      [ -z "$NODE_ROLE_ARN" ] || [ -z "$NODE_INSTANCE_PROFILE_NAME" ] && \
+        { echo "ERROR: Missing artifacts"; exit 1; }
+    - export TF_VAR_region="${AWS_DEFAULT_REGION}"
+    - export TF_VAR_environment="${CI_COMMIT_REF_NAME}"
+    - export TF_VAR_launch_template_name="qdrant-${CI_COMMIT_REF_NAME}-lt"
+    - export TF_VAR_node_group_name="${CI_COMMIT_REF_NAME}-ng-v1"
+    - export TF_VAR_cluster_name="${CLUSTER_NAME}"
+    - export TF_VAR_api_server_endpoint="${EKS_ENDPOINT}"
+    - export TF_VAR_certificate_authority="${EKS_CA}"
+    - export TF_VAR_node_role_arn="${NODE_ROLE_ARN}"
+    - |
+      LT_NAME="qdrant-${CI_COMMIT_REF_NAME}-lt"
+      LT_ID=$(aws ec2 describe-launch-templates \
+        --filters "Name=launch-template-name,Values=${LT_NAME}" \
+        --query "LaunchTemplates[0].LaunchTemplateId" --output text 2>/dev/null || echo "NOT_FOUND")
+      LT_IN_STATE=$(terraform state list aws_launch_template.qdrant_eks_lt 2>/dev/null || true)
+      [ "$LT_ID" != "NOT_FOUND" ] && [ "$LT_ID" != "None" ] && [ -z "$LT_IN_STATE" ] && \
+        terraform import aws_launch_template.qdrant_eks_lt "$LT_ID" || true
+    - terraform plan -out=tfplan
+    - terraform apply -auto-approve tfplan
+    - |
+      echo "LAUNCH_TEMPLATE_ID=$(terraform output -raw launch_template_id)"                  >> ../../lt_outputs.env
+      echo "LAUNCH_TEMPLATE_NAME=$(terraform output -raw launch_template_name)"              >> ../../lt_outputs.env
+      echo "LAUNCH_TEMPLATE_VERSION=$(terraform output -raw launch_template_latest_version)" >> ../../lt_outputs.env
+      echo "NODE_GROUP_NAME=${CI_COMMIT_REF_NAME}-ng-v1"                                     >> ../../lt_outputs.env
+  artifacts:
+    reports:
+      dotenv: lt_outputs.env
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 3 — Node Group + Add-ons
+# ═══════════════════════════════════════════════════════════════════════════════
+node_group_creation:
+  stage: node_group_setup
+  timeout: 90m
+  tags:
+    - genai_runner
+  image:
+    name: hashicorp/terraform:light
+    entrypoint: ["/bin/sh", "-c"]
+  needs:
+    - job: iam_roles_setup
+      artifacts: true
+    - job: eks_cluster_creation
+      artifacts: true
+    - job: launch_template_creation
+      artifacts: true
+  before_script: *aws_auth
+  script:
+    - cd qdrant_deployment/node_group
+    - terraform init
+        -backend-config="bucket=${TF_STATE_BUCKET}"
+        -backend-config="key=Qdrant-Deployment/node_group/terraform.tfstate"
+        -backend-config="region=${AWS_DEFAULT_REGION}"
+        -backend-config="dynamodb_table=${TF_STATE_LOCK_TABLE}"
+    - terraform workspace select "${CI_COMMIT_REF_NAME}" || terraform workspace new "${CI_COMMIT_REF_NAME}"
+    - |
+      for VAR in CLUSTER_NAME LAUNCH_TEMPLATE_NAME LAUNCH_TEMPLATE_VERSION NODE_GROUP_NAME \
+                 NODE_ROLE_ARN EBS_CSI_ROLE_ARN CLOUDWATCH_ROLE_ARN; do
+        eval VAL=\$$VAR
+        [ -z "$VAL" ] && { echo "ERROR: Missing: $VAR"; exit 1; }
+      done
+    - export TF_VAR_region="${AWS_DEFAULT_REGION}"
+    - export TF_VAR_environment="${CI_COMMIT_REF_NAME}"
+    - export TF_VAR_cluster_name="${CLUSTER_NAME}"
+    - export TF_VAR_node_group_name="${NODE_GROUP_NAME}"
+    - export TF_VAR_launch_template_name="${LAUNCH_TEMPLATE_NAME}"
+    - export TF_VAR_launch_template_version="${LAUNCH_TEMPLATE_VERSION}"
+    - export TF_VAR_node_role_arn="${NODE_ROLE_ARN}"
+    - export TF_VAR_ebs_csi_role_arn="${EBS_CSI_ROLE_ARN}"
+    - export TF_VAR_cloudwatch_role_arn="${CLOUDWATCH_ROLE_ARN}"
+    - |
+      MAX_WAIT=1800; INTERVAL=30; ELAPSED=0
+      NG_STATUS=$(aws eks describe-nodegroup --cluster-name "${CLUSTER_NAME}" \
+        --nodegroup-name "${NODE_GROUP_NAME}" --query "nodegroup.status" --output text 2>/dev/null || echo "NOT_FOUND")
+      while [ "$NG_STATUS" = "CREATING" ] || [ "$NG_STATUS" = "UPDATING" ]; do
+        [ "$ELAPSED" -ge "$MAX_WAIT" ] && { echo "Timeout"; exit 1; }
+        echo "${NG_STATUS} — ${ELAPSED}s"; sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+        NG_STATUS=$(aws eks describe-nodegroup --cluster-name "${CLUSTER_NAME}" \
+          --nodegroup-name "${NODE_GROUP_NAME}" --query "nodegroup.status" --output text 2>/dev/null || echo "NOT_FOUND")
+      done
+      echo "Node group stable: $NG_STATUS"
+    - |
+      import_if_missing() {
+        TF_RESOURCE="$1"; IMPORT_ID="$2"; DESCRIPTION="$3"
+        terraform state list "$TF_RESOURCE" >/dev/null 2>&1 && { echo "[$DESCRIPTION] In state."; return; }
+        [ -n "$IMPORT_ID" ] && [ "$IMPORT_ID" != "NOT_FOUND" ] && [ "$IMPORT_ID" != "None" ] && \
+          terraform import "$TF_RESOURCE" "$IMPORT_ID" && echo "[$DESCRIPTION] Imported." || \
+          echo "[$DESCRIPTION] Will create."
+      }
+      NG_STATUS=$(aws eks describe-nodegroup --cluster-name "${CLUSTER_NAME}" \
+        --nodegroup-name "${NODE_GROUP_NAME}" --query "nodegroup.status" --output text 2>/dev/null || echo "NOT_FOUND")
+      if [ "$NG_STATUS" != "NOT_FOUND" ]; then
+        import_if_missing "aws_eks_node_group.qdrant_ng" "${CLUSTER_NAME}:${NODE_GROUP_NAME}" "Node Group"
+        import_if_missing "aws_eks_addon.coredns" "${CLUSTER_NAME}:coredns" "Add-on: coredns"
+        import_if_missing "aws_eks_addon.ebs_csi_driver" "${CLUSTER_NAME}:aws-ebs-csi-driver" "Add-on: ebs-csi"
+        CW_ASSOC_ID=$(aws eks list-pod-identity-associations --cluster-name "${CLUSTER_NAME}" \
+          --namespace amazon-cloudwatch --service-account cloudwatch-agent \
+          --query "associations[0].associationId" --output text 2>/dev/null || echo "NOT_FOUND")
+        [ "$CW_ASSOC_ID" != "NOT_FOUND" ] && [ "$CW_ASSOC_ID" != "None" ] && \
+          import_if_missing "aws_eks_pod_identity_association.cloudwatch_observability" \
+            "${CLUSTER_NAME},${CW_ASSOC_ID}" "Pod Identity: cloudwatch"
+        import_if_missing "aws_eks_addon.cloudwatch_observability" \
+          "${CLUSTER_NAME}:amazon-cloudwatch-observability" "Add-on: cloudwatch"
+      fi
+    - terraform plan -out=tfplan
+    - terraform apply -auto-approve tfplan
+    - |
+      echo "NODE_GROUP_ARN=$(terraform output -raw node_group_arn)"       >> ../../ng_outputs.env
+      echo "NODE_GROUP_STATUS=$(terraform output -raw node_group_status)" >> ../../ng_outputs.env
+      echo "NODE_GROUP_NAME=$(terraform output -raw node_group_name)"     >> ../../ng_outputs.env
+  artifacts:
+    reports:
+      dotenv: ng_outputs.env
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 4 — Karpenter CRDs + NodePool + EC2NodeClass
+# ═══════════════════════════════════════════════════════════════════════════════
+karpenter_setup:
+  stage: karpenter_setup
+  timeout: 20m
+  tags:
+    - genai_runner
+  image:
+    name: alpine/k8s:1.29.2
+    entrypoint: ["/bin/sh", "-c"]
+  needs:
+    - job: iam_roles_setup
+      artifacts: true
+    - job: eks_cluster_creation
+      artifacts: true
+    - job: node_group_creation
+      artifacts: true
+  before_script:
+    - apk add --no-cache curl jq python3 py3-pip bash openssl wget
+    - wget -q https://get.helm.sh/helm-v3.15.4-linux-amd64.tar.gz
+    - tar -zxf helm-v3.15.4-linux-amd64.tar.gz
+    - mv linux-amd64/helm /usr/local/bin/helm
+    - python3 -m venv .venv
+    - source .venv/bin/activate
+    - pip install awscli
+    - |
+      TEMP_ROLE=$(aws sts assume-role --role-arn "$ROLE_ARN" --role-session-name "GitLabKarpenter")
+      export AWS_ACCESS_KEY_ID=$(echo $TEMP_ROLE     | jq -r .Credentials.AccessKeyId)
+      export AWS_SECRET_ACCESS_KEY=$(echo $TEMP_ROLE | jq -r .Credentials.SecretAccessKey)
+      export AWS_SESSION_TOKEN=$(echo $TEMP_ROLE     | jq -r .Credentials.SessionToken)
+    - aws sts get-caller-identity
+    - *open_eks
+    - aws eks update-kubeconfig --region "${AWS_DEFAULT_REGION}" --name "${CLUSTER_NAME}"
+    - |
+      MAX_WAIT=60; INTERVAL=10; ELAPSED=0
+      until kubectl get nodes 2>/dev/null; do
+        [ "$ELAPSED" -ge "$MAX_WAIT" ] && { echo "ERROR: kubectl not ready"; exit 1; }
+        sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+      done
+  script:
+    - |
+      [ -z "$CLUSTER_NAME" ] && { echo "ERROR: Missing CLUSTER_NAME"; exit 1; }
+
+      echo "=========================================="
+      echo "Karpenter ${KARPENTER_VERSION} Setup"
+      echo "=========================================="
+
+      # ── Step 1: Ensure CRDs exist ─────────────────────────────────────────
+      echo "Checking Karpenter CRDs..."
+      if ! kubectl get crd nodepools.karpenter.sh >/dev/null 2>&1; then
+        echo "CRDs not found - installing..."
+        helm template karpenter-crds oci://public.ecr.aws/karpenter/karpenter \
+          --version "${KARPENTER_VERSION}" \
+          --namespace kube-system \
+          --include-crds \
+          --set settings.clusterName="${CLUSTER_NAME}" \
+          | grep -E "^(apiVersion|kind|metadata|spec):" | kubectl apply -f - || true
+
+        sleep 10
+        kubectl wait --for=condition=Established crd/nodepools.karpenter.sh --timeout=60s
+        kubectl wait --for=condition=Established crd/ec2nodeclasses.karpenter.k8s.aws --timeout=60s
+      else
+        echo "✓ CRDs already exist"
+      fi
+
+      # Clean up duplicate karpenter-crds deployment
+      kubectl delete deployment karpenter-crds -n kube-system 2>/dev/null || true
+
+      # ── Step 2: Ensure ServiceAccount exists ──────────────────────────────
+      echo "Checking ServiceAccount..."
+      kubectl create serviceaccount karpenter -n kube-system 2>/dev/null || echo "✓ ServiceAccount exists"
+
+      # ── Step 3: Ensure Karpenter controller is running ────────────────────
+      echo "Checking Karpenter controller..."
+      if ! kubectl get deployment karpenter -n kube-system >/dev/null 2>&1; then
+        echo "Installing Karpenter controller..."
+        helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
+          --namespace kube-system \
+          --version "${KARPENTER_VERSION}" \
+          --set serviceAccount.create=false \
+          --set serviceAccount.name=karpenter \
+          --set settings.clusterName="${CLUSTER_NAME}" \
+          --set settings.interruptionQueue="${CLUSTER_NAME}" \
+          --set controller.resources.requests.cpu=1 \
+          --set controller.resources.requests.memory=1Gi \
+          --set controller.resources.limits.cpu=1 \
+          --set controller.resources.limits.memory=1Gi \
+          --set tolerations[0].key=workload \
+          --set tolerations[0].operator=Equal \
+          --set tolerations[0].value=qdrant \
+          --set tolerations[0].effect=NoSchedule \
+          --timeout=3m
+      else
+        READY=$(kubectl get deployment karpenter -n kube-system -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+        if [ "$READY" -gt 0 ]; then
+          echo "✓ Karpenter controller already running ($READY replicas)"
+        else
+          echo "WARNING: Karpenter controller exists but may not be ready"
+        fi
+      fi
+
+      # ── Step 4: Apply NodePool and EC2NodeClass ───────────────────────────
+      echo "Applying NodePool and EC2NodeClass..."
+      sed -e "s|\${CLUSTER_NAME}|${CLUSTER_NAME}|g" \
+          -e "s|\${ENVIRONMENT}|${CI_COMMIT_REF_NAME}|g" \
+        qdrant_deployment/qdrant_setup/karpenter-provisioner.yaml > /tmp/karpenter-provisioner.yaml
+
+      kubectl replace --force -f /tmp/karpenter-provisioner.yaml || kubectl apply -f /tmp/karpenter-provisioner.yaml
+
+      sleep 3
+
+      # ── Step 5: Verify everything ─────────────────────────────────────────
+      echo ""
+      echo "=========================================="
+      echo "Verification:"
+      echo "=========================================="
+
+      if kubectl get nodepool qdrant-pool >/dev/null 2>&1; then
+        echo "✓ NodePool exists"
+        kubectl get nodepool qdrant-pool
+      else
+        echo "✗ NodePool NOT FOUND"
+        exit 1
+      fi
+
+      if kubectl get ec2nodeclass qdrant-node-class >/dev/null 2>&1; then
+        echo "✓ EC2NodeClass exists"
+        kubectl get ec2nodeclass qdrant-node-class
+      else
+        echo "✗ EC2NodeClass NOT FOUND"
+        exit 1
+      fi
+
+      READY=$(kubectl get deployment karpenter -n kube-system -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+      if [ "$READY" -gt 0 ]; then
+        echo "✓ Karpenter controller running ($READY replicas)"
+      else
+        echo "✗ Karpenter controller NOT READY"
+      fi
+
+      echo ""
+      echo "=========================================="
+      echo "✓ Karpenter ${KARPENTER_VERSION} Setup Complete!"
+      echo "=========================================="
+
+  after_script:
+    - apk add --no-cache curl jq python3 py3-pip
+    - python3 -m venv .venv
+    - source .venv/bin/activate
+    - pip install awscli
+    - |
+      TEMP_ROLE=$(aws sts assume-role --role-arn "$ROLE_ARN" --role-session-name "GitLabCleanup")
+      export AWS_ACCESS_KEY_ID=$(echo $TEMP_ROLE     | jq -r .Credentials.AccessKeyId)
+      export AWS_SECRET_ACCESS_KEY=$(echo $TEMP_ROLE | jq -r .Credentials.SecretAccessKey)
+      export AWS_SESSION_TOKEN=$(echo $TEMP_ROLE     | jq -r .Credentials.SessionToken)
+    - *close_eks
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 5 — Qdrant Deploy
+# ═══════════════════════════════════════════════════════════════════════════════
+qdrant_deployment:
+  stage: qdrant_deploy
+  timeout: 45m
+  tags:
+    - genai_runner
+  image:
+    name: alpine/k8s:1.29.2
+    entrypoint: ["/bin/sh", "-c"]
+  needs:
+    - job: iam_roles_setup
+      artifacts: true
+    - job: eks_cluster_creation
+      artifacts: true
+    - job: node_group_creation
+      artifacts: true
+    - job: karpenter_setup
+
+  before_script:
+    - apk add --no-cache curl jq python3 py3-pip bash openssl
+    - wget -q https://get.helm.sh/helm-v3.15.4-linux-amd64.tar.gz
+    - tar -zxf helm-v3.15.4-linux-amd64.tar.gz
+    - mv linux-amd64/helm /usr/local/bin/helm
+    - python3 -m venv .venv
+    - source .venv/bin/activate
+    - pip install awscli
+    - |
+      TEMP_ROLE=$(aws sts assume-role --role-arn "$ROLE_ARN" --role-session-name "GitLabDeploy")
+      export AWS_ACCESS_KEY_ID=$(echo $TEMP_ROLE     | jq -r .Credentials.AccessKeyId)
+      export AWS_SECRET_ACCESS_KEY=$(echo $TEMP_ROLE | jq -r .Credentials.SecretAccessKey)
+      export AWS_SESSION_TOKEN=$(echo $TEMP_ROLE     | jq -r .Credentials.SessionToken)
+    - aws sts get-caller-identity
+    - *open_eks
+    - aws eks update-kubeconfig --region "${AWS_DEFAULT_REGION}" --name "${CLUSTER_NAME}"
+    - |
+      MAX_WAIT=120; INTERVAL=10; ELAPSED=0
+      until kubectl get nodes 2>/dev/null; do
+        [ "$ELAPSED" -ge "$MAX_WAIT" ] && { echo "ERROR: kubectl still failing after ${MAX_WAIT}s"; exit 1; }
+        echo "kubectl not ready (${ELAPSED}s)..."
+        sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+      done
+      echo "kubectl connectivity confirmed."
+
+  script:
+    - |
+      kubectl_retry() {
+        KR_MAX=5; KR_WAIT=15; KR_ATTEMPT=0
+        until kubectl "$@"; do
+          KR_ATTEMPT=$((KR_ATTEMPT + 1))
+          [ "$KR_ATTEMPT" -ge "$KR_MAX" ] && { echo "ERROR: kubectl $* failed after $KR_MAX attempts"; return 1; }
+          echo "kubectl failed (attempt $KR_ATTEMPT/$KR_MAX) — retrying in ${KR_WAIT}s..."
+          sleep "$KR_WAIT"
+        done
+      }
+
+      MISSING=""
+      [ -z "$IMAGE_TAG" ]    && MISSING="$MISSING IMAGE_TAG"
+      [ -z "$CLUSTER_NAME" ] && MISSING="$MISSING CLUSTER_NAME"
+      [ -n "$MISSING" ] && { echo "ERROR: Missing CI/CD variables:$MISSING"; exit 1; }
+      echo "All variables present. IMAGE_TAG=${IMAGE_TAG}"
+
+      kubectl delete mutatingwebhookconfiguration aws-load-balancer-mutating-webhook 2>/dev/null || true
+      kubectl delete validatingwebhookconfiguration aws-load-balancer-validating-webhook 2>/dev/null || true
+
+      helm repo add eks https://aws.github.io/eks-charts
+      helm repo update
+
+      VPC_ID=$(aws eks describe-cluster \
+        --name "${CLUSTER_NAME}" \
+        --query 'cluster.resourcesVpcConfig.vpcId' \
+        --output text)
+
+      helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+        -n kube-system \
+        --create-namespace \
+        --set clusterName="${CLUSTER_NAME}" \
+        --set serviceAccount.create=false \
+        --set serviceAccount.name=aws-load-balancer-controller \
+        --set region="${AWS_DEFAULT_REGION}" \
+        --set vpcId="${VPC_ID}" \
+        --set tolerations[0].key=workload \
+        --set tolerations[0].operator=Equal \
+        --set tolerations[0].value=qdrant \
+        --set tolerations[0].effect=NoSchedule \
+        --wait --timeout=10m
+
+      LBC_ROLE_ARN="arn:aws:iam::235546316205:role/AWSLoadBalancerControllerRole"
+      kubectl create serviceaccount aws-load-balancer-controller \
+        -n kube-system 2>/dev/null || echo "ServiceAccount already exists."
+      kubectl annotate serviceaccount aws-load-balancer-controller \
+        -n kube-system eks.amazonaws.com/role-arn="${LBC_ROLE_ARN}" --overwrite
+      kubectl rollout restart deployment aws-load-balancer-controller -n kube-system
+
+      MAX_WAIT=300; INTERVAL=15; ELAPSED=0
+      while [ "$ELAPSED" -lt "$MAX_WAIT" ]; do
+        LBC_READY=$(kubectl get deployment aws-load-balancer-controller \
+          -n kube-system -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+        LBC_DESIRED=$(kubectl get deployment aws-load-balancer-controller \
+          -n kube-system -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "1")
+        echo "LBC ready: ${LBC_READY:-0}/${LBC_DESIRED} (${ELAPSED}s)"
+        [ -n "$LBC_READY" ] && [ "$LBC_READY" != "0" ] && [ "$LBC_READY" = "$LBC_DESIRED" ] && break
+        sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+      done
+      sleep 20
+
+      echo "Verifying ECR image: ${IMAGE_TAG}..."
+      IMAGE_EXISTS=$(aws ecr describe-images \
+        --repository-name olllama-qdrant-image \
+        --image-ids imageTag="${IMAGE_TAG}" \
+        --region "${AWS_DEFAULT_REGION}" \
+        --query "imageDetails[0].imageDigest" \
+        --output text 2>/dev/null || echo "NOT_FOUND")
+      [ "$IMAGE_EXISTS" = "NOT_FOUND" ] || [ "$IMAGE_EXISTS" = "None" ] && \
+        { echo "ERROR: Image ${IMAGE_TAG} not found in ECR"; exit 1; }
+      echo "Image verified."
+
+      sed -e "s|\${ENVIRONMENT}|${CI_COMMIT_REF_NAME}|g" \
+          -e "s|\${IMAGE_TAG}|${IMAGE_TAG}|g" \
+        qdrant_deployment/qdrant_setup/qdrant-manifests.yaml > /tmp/qdrant-rendered.yaml
+      kubectl_retry apply --validate=false -f /tmp/qdrant-rendered.yaml
+
+      sleep 10
+      kubectl annotate ingress qdrant-ingress-new \
+        -n qdrant-ns reconcile="$(date +%s)" \
+        --overwrite 2>/dev/null || true
+
+      MAX_WAIT=600; INTERVAL=20; ELAPSED=0
+      while [ "$ELAPSED" -lt "$MAX_WAIT" ]; do
+        READY=$(kubectl get statefulset qdrant -n qdrant-ns \
+          -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+        DESIRED=$(kubectl get statefulset qdrant -n qdrant-ns \
+          -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "1")
+        echo "StatefulSet ready: ${READY:-0}/${DESIRED} (${ELAPSED}s)"
+        [ -n "$READY" ] && [ "$READY" != "0" ] && [ "$READY" = "$DESIRED" ] && break
+        sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+      done
+
+      MAX_WAIT=300; INTERVAL=15; ELAPSED=0; ALB_DNS=""
+      while [ "$ELAPSED" -lt "$MAX_WAIT" ]; do
+        ALB_DNS=$(aws elbv2 describe-load-balancers \
+          --names "qdrant-separate-alb" \
+          --region "${AWS_DEFAULT_REGION}" \
+          --query "LoadBalancers[0].DNSName" \
+          --output text 2>/dev/null || echo "")
+        [ -n "$ALB_DNS" ] && [ "$ALB_DNS" != "None" ] && [ "$ALB_DNS" != "null" ] && break
+        echo "ALB not ready yet (${ELAPSED}s)..."
+        sleep "$INTERVAL"; ELAPSED=$((ELAPSED + INTERVAL))
+      done
+
+      if [ -n "$ALB_DNS" ] && [ "$ALB_DNS" != "None" ] && [ "$ALB_DNS" != "null" ]; then
+        echo "ALB_DNS=${ALB_DNS}" >> qdrant_outputs.env
+        echo "SUCCESS — Internal ALB: http://${ALB_DNS}"
+      else
+        echo "WARNING: ALB not provisioned within timeout."
+        echo "ALB_DNS=PENDING" >> qdrant_outputs.env
+      fi
+      echo "Deployment complete. Cluster: ${CLUSTER_NAME} | Image: ${IMAGE_TAG} | ALB: ${ALB_DNS}"
+
+  after_script:
+    - apk add --no-cache curl jq python3 py3-pip
+    - python3 -m venv .venv
+    - source .venv/bin/activate
+    - pip install awscli
+    - |
+      TEMP_ROLE=$(aws sts assume-role --role-arn "$ROLE_ARN" --role-session-name "GitLabCleanup")
+      export AWS_ACCESS_KEY_ID=$(echo $TEMP_ROLE     | jq -r .Credentials.AccessKeyId)
+      export AWS_SECRET_ACCESS_KEY=$(echo $TEMP_ROLE | jq -r .Credentials.SecretAccessKey)
+      export AWS_SESSION_TOKEN=$(echo $TEMP_ROLE     | jq -r .Credentials.SessionToken)
+    - *close_eks
+
+  artifacts:
+    reports:
+      dotenv: qdrant_outputs.env
+    when: always

@@ -1,0 +1,278 @@
+# apiVersion: karpenter.sh/v1
+# kind: NodePool
+# metadata:
+#   name: qdrant-pool
+
+# spec:
+#   template:
+#     metadata:
+#       labels:
+#         workload: qdrant
+
+#     spec:
+#       requirements:
+#         - key: karpenter.sh/capacity-type
+#           operator: In
+#           values:
+#             - on-demand
+
+#         # Restrict to known working instance type(s)
+#         # Add more approved instance types if needed
+#         - key: node.kubernetes.io/instance-type
+#           operator: In
+#           values:
+#             - c5.12xlarge
+
+#         - key: kubernetes.io/arch
+#           operator: In
+#           values:
+#             - amd64
+
+#       taints:
+#         - key: workload
+#           value: qdrant
+#           effect: NoSchedule
+
+#       nodeClassRef:
+#         group: karpenter.k8s.aws
+#         kind: EC2NodeClass
+#         name: qdrant-node-class
+
+#   limits:
+#     cpu: "200"
+
+#   disruption:
+#     consolidationPolicy: WhenEmptyOrUnderutilized
+#     consolidateAfter: 1m
+
+# ---
+# apiVersion: karpenter.k8s.aws/v1
+# kind: EC2NodeClass
+# metadata:
+#   name: qdrant-node-class
+
+# spec:
+#   amiFamily: AL2
+
+#   role: KarpenterNodeRole-qdrant
+
+#   # Use approved AMI from working EKS nodegroup launch template
+#   amiSelectorTerms:
+#     - id: ami-075983a78aa26ba71
+
+#   subnetSelectorTerms:
+#     - tags:
+#         karpenter.sh/discovery: qdrant-dev-EKS
+#
+#   securityGroupSelectorTerms:
+#     - tags:
+#         karpenter.sh/discovery: qdrant-dev-EKS
+
+#   blockDeviceMappings:
+#     - deviceName: /dev/xvda
+#       ebs:
+#         volumeSize: 50Gi
+#         volumeType: gp3
+#         encrypted: true
+#         deleteOnTermination: true
+
+#   metadataOptions:
+#     httpEndpoint: enabled
+#     httpTokens: required
+#     httpPutResponseHopLimit: 1
+#     httpProtocolIPv6: disabled
+
+#   tags:
+#     Environment: dev
+#     ManagedBy: karpenter
+#     Project: qdrant
+# apiVersion: karpenter.sh/v1
+# kind: NodePool
+# metadata:
+#   name: qdrant-pool
+
+# spec:
+#   template:
+#     metadata:
+#       labels:
+#         workload: qdrant
+
+#     spec:
+#       requirements:
+#         - key: karpenter.sh/capacity-type
+#           operator: In
+#           values:
+#             - on-demand
+
+#         - key: node.kubernetes.io/instance-type
+#           operator: In
+#           values:
+#             - c5.12xlarge
+
+#         - key: kubernetes.io/arch
+#           operator: In
+#           values:
+#             - amd64
+
+#       taints:
+#         - key: workload
+#           value: qdrant
+#           effect: NoSchedule
+
+#       nodeClassRef:
+#         group: karpenter.k8s.aws
+#         kind: EC2NodeClass
+#         name: qdrant-node-class
+
+#   limits:
+#     cpu: "500"
+
+#   disruption:
+#     consolidationPolicy: WhenEmptyOrUnderutilized
+#     consolidateAfter: 1m
+
+# ---
+# apiVersion: karpenter.k8s.aws/v1
+# kind: EC2NodeClass
+# metadata:
+#   name: qdrant-node-class
+
+# spec:
+#   amiFamily: AL2
+
+#   amiSelectorTerms:
+#     - id: ami-075983a78aa26ba71
+
+#   role: KarpenterNodeRole-qdrant
+
+#   subnetSelectorTerms:
+#     - tags:
+#         karpenter.sh/discovery: qdrant-dev-EKS
+
+#   securityGroupSelectorTerms:
+#     - tags:
+#         karpenter.sh/discovery: qdrant-dev-EKS
+
+#   blockDeviceMappings:
+#     - deviceName: /dev/xvda
+#       ebs:
+#         volumeSize: 50Gi
+#         volumeType: gp3
+#         encrypted: true
+#         deleteOnTermination: true
+
+#   metadataOptions:
+#     httpEndpoint: enabled
+#     httpTokens: required
+#     httpPutResponseHopLimit: 2
+#     httpProtocolIPv6: disabled
+
+#   tags:
+#     Environment: dev
+#     ManagedBy: karpenter
+#     Project: qd
+
+
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: qdrant-pool
+
+spec:
+  template:
+    metadata:
+      labels:
+        workload: qdrant
+
+    spec:
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values:
+            - on-demand
+
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values:
+            - c5.12xlarge
+
+        - key: kubernetes.io/arch
+          operator: In
+          values:
+            - amd64
+
+      taints:
+        - key: workload
+          value: qdrant
+          effect: NoSchedule
+
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: qdrant-node-class
+
+  limits:
+    cpu: "500"
+
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: qdrant-node-class
+
+spec:
+  amiFamily: AL2
+
+  amiSelectorTerms:
+    - id: ami-075983a78aa26ba71
+
+  role: KarpenterNodeRole-qdrant
+
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: qdrant-dev-EKS
+
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: qdrant-dev-EKS
+
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 50Gi
+        volumeType: gp3
+        encrypted: true
+        kmsKeyID: "arn:aws:kms:us-west-2:235546316205:key/ae1a3025-520a-47dc-8155-ac636c342dbd"
+        deleteOnTermination: true
+
+  metadataOptions:
+    httpEndpoint: enabled
+    httpTokens: required
+    httpPutResponseHopLimit: 2
+    httpProtocolIPv6: disabled
+
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+    --BOUNDARY
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    set -ex
+
+    /etc/eks/bootstrap.sh qdrant-dev-EKS \
+      --apiserver-endpoint 'https://4B2F5F15C0CC73EDE5D761FC1AB1F2F9.gr7.us-west-2.eks.amazonaws.com' \
+      --b64-cluster-ca 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURCVENDQWUyZ0F3SUJBZ0lJZCs4NUhCaHpPTW93RFFZSktvWklodmNOQVFFTEJRQXdGVEVUTUJFR0ExVUUKQXhNS2EzVmlaWEp1WlhSbGN6QWVGdzB5TmpBME1ETXhNekkxTWpKYUZ3MHpOakF6TXpFeE16TXdNakphTUJVeApFekFSQmdOVkJBTVRDbXQxWW1WeWJtVjBaWE13Z2dFaU1BMEdDU3FHU0liM0RRRUJBUVVBQTRJQkR3QXdnZ0VLCkFvSUJBUUREb1VVam13bVgrd0RobnJzbDI2Y3NlRGZVWURNS3kwUVhadEFTdVlNTXdDYjY1Z3ZDMHVlUyttbHgKNW5POER0aks2S2wzS3JhUHZHSVV3Tm84cVlKSytKYno2cGVsQzlMTEk1MitXMjQvSjg4aDAxQTRMKzZDUXh5Mgo1TDhVMFZPVkNCRy9QY2ZkTnIrbnFmOGJnbW9OZitCWldDUFRrczdVbVF1SDhvQjVIZEcwemV5M0pCU0NyQlRwCi9rV3ZwbURyclpERlNrVUN4dk9pa3JEWVVhb2VySUdQZUhISWQwZ1B1SXAxelJJaDJoeDRUZWpCODVTeE5PeFMKdEhHcjNsYTZTRGpwLzhPTzFHcXJPR3Y3bFYwaHZqVENTVnYvMHVPSk1Fck03aXBqTDVYWG5rK1NJNDM3L1FkWgpmZVAwMnRSblBxa0Q0bHdQWmJkTXVraGxRNjZ0QWdNQkFBR2pXVEJYTUE0R0ExVWREd0VCL3dRRUF3SUNwREFQCkJnTlZIUk1CQWY4RUJUQURBUUgvTUIwR0ExVWREZ1FXQkJUYUp2SGVSTmI0NXQzc3VvdEE2a2lReUsxaElUQVYKQmdOVkhSRUVEakFNZ2dwcmRXSmxjbTVsZEdWek1BMEdDU3FHU0liM0RRRUJDd1VBQTRJQkFRQndOTHhGSG5RUgovdVYrTFp4QksvYmpWeklwTUFCVEhVNS85VFhaelBHQW9ocURBdzZhSTYyM2ZsSDFDK0RqTVo4MnlqSEh0ZkU2Cm4vN05LaTYzckRlbTlvS2RRc2JGSFVWQ0EvTVFnSUc1Y0p4RWptbGI4d0lMQVRjak5ORTFOemZkTFNVOFFyVzQKQ2lmSVl5VjBrckcwT0JVYzlUZnlqbmhFVTBOSTZlZFZYQXlGVEo0dGxOd1VjN0lWb0xzRmRrQzRGbDRYZlhmbApLdWIvbm04M1QxL2t4OEx6cTc3ZFU3amRIdDhMek9LMWQ5M2NPN3lLajNCdFg3RmpUTDdDaFVKc2JSUFBmQ1ZvCnM3YUV1RzF6Y3NNZUlpTTlwOFZlTFk4ZGhFSEpiSXp5MnYrZWc3VVdPQ1VZNDJkNE5hVlpjYnNpZS9YZnk2MHMKVGJJRXFFVDdkemxtCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K' \
+      --kubelet-extra-args '--node-labels=environment=dev,workload=qdrant --register-with-taints=workload=qdrant:NoSchedule'
+
+    --BOUNDARY--
+
+  tags:
+    Environment: dev
+    ManagedBy: karpenter
+    Project: qd

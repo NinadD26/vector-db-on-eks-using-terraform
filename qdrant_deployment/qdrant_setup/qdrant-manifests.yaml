@@ -1,0 +1,343 @@
+# ── Namespace ──────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: qdrant-ns
+  labels:
+    environment: "${ENVIRONMENT}"
+    managed-by: gitlab-ci
+
+---
+# ── StorageClass (gp3 + encryption) ────────────────────────────────────────────
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: qdrant-gp3
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  fsType: ext4
+  encrypted: "true"
+  kmsKeyId: alias/aws/ebs
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+
+---
+# ── NetworkPolicy (FIXED) ──────────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: qdrant-allow-app
+  namespace: qdrant-ns
+spec:
+  podSelector:
+    matchLabels:
+      app: qdrant
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              qdrant-client: "true"
+        - namespaceSelector:
+            matchLabels:
+              qdrant-client: "true"
+      ports:
+        - port: 6333
+        - port: 6334
+
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+        - ipBlock:
+            cidr: 10.172.61.0/24
+        - ipBlock:
+            cidr: 100.119.0.0/16
+        - ipBlock:
+            cidr: 10.172.45.64/26
+        - ipBlock:
+            cidr: 10.172.66.128/26
+      ports:
+        - port: 6333
+        - port: 6334
+
+---
+# ── PodDisruptionBudget ───────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: qdrant-pdb
+  namespace: qdrant-ns
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: qdrant
+
+---
+# ── Headless Service ───────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: qdrant-headless
+  namespace: qdrant-ns
+  labels:
+    app: qdrant
+spec:
+  clusterIP: None
+  selector:
+    app: qdrant
+  ports:
+    - name: http
+      port: 6333
+    - name: grpc
+      port: 6334
+
+---
+# ── Internal Service ───────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: qdrant-internal
+  namespace: qdrant-ns
+  labels:
+    app: qdrant
+spec:
+  type: ClusterIP
+  selector:
+    app: qdrant
+  ports:
+    - name: http
+      port: 80
+      targetPort: 6333
+
+---
+# ── StatefulSet (API KEY REMOVED) ──────────────────────────────────────────────
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: qdrant
+  namespace: qdrant-ns
+  labels:
+    app: qdrant
+    environment: "${ENVIRONMENT}"
+spec:
+  serviceName: qdrant-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: qdrant
+
+  template:
+    metadata:
+      labels:
+        app: qdrant
+        environment: "${ENVIRONMENT}"
+
+    spec:
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: qdrant
+          effect: NoSchedule
+
+      nodeSelector:
+        workload: qdrant
+
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: qdrant
+
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule  # Switch back to DoNotSchedule for Prod Grade
+          labelSelector:
+            matchLabels:
+              app: qdrant
+
+      # affinity:
+      #   podAntiAffinity:
+      #     requiredDuringSchedulingIgnoredDuringExecution:
+      #       - labelSelector:
+      #           matchLabels:
+      #             app: qdrant
+      #         topologyKey: kubernetes.io/hostname
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: qdrant
+              topologyKey: kubernetes.io/hostname
+
+      # ── ADDED: allow Qdrant to flush WAL before SIGKILL ──────────────────────
+      terminationGracePeriodSeconds: 60
+
+      containers:
+        - name: qdrant
+          image: 235546316205.dkr.ecr.us-west-2.amazonaws.com/olllama-qdrant-image:${IMAGE_TAG}
+          imagePullPolicy: Always
+
+          ports:
+            - containerPort: 6333
+              name: http
+            - containerPort: 6334
+              name: grpc
+
+          env:
+            - name: QDRANT__STORAGE__STORAGE_PATH
+              value: "/qdrant/storage"
+
+          volumeMounts:
+            - name: qdrant-storage
+              mountPath: /qdrant/storage
+
+          resources:
+            requests:
+              memory: "2Gi"
+              cpu: "500m"
+            limits:
+              memory: "6Gi"
+              cpu: "2000m"
+
+          # ── ADDED: startupProbe ────────────────────────────────────────────────
+          # Gives Qdrant up to 120s to finish startup (12 attempts × 10s).
+          # While this probe is failing, liveness and readiness are suspended —
+          # so liveness cannot kill the pod during a slow cold start on large
+          # vector collections. Once startup succeeds, normal liveness takes over.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 6333
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 12   # 12 × 10s = 120s max startup window
+            timeoutSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6333
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+            timeoutSeconds: 5      # ADDED: default 1s is too tight under load
+
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 6333
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 5      # ADDED: default 1s is too tight under load
+
+  volumeClaimTemplates:
+    - metadata:
+        name: qdrant-storage
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: qdrant-gp3
+        resources:
+          requests:
+            storage: 50Gi
+
+---
+# ── ADDED: HorizontalPodAutoscaler ────────────────────────────────────────────
+# Scales Qdrant pods between 2 and 6 replicas based on CPU utilisation.
+# Target 60% CPU — gives headroom before a node gets saturated.
+# NOTE: StatefulSet HPA requires the metrics-server to be running in the cluster.
+# Install with:  kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+# For custom metrics (e.g. Qdrant request latency), replace the resource metric
+# below with an external metric once a Prometheus adapter is configured.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: qdrant-hpa
+  namespace: qdrant-ns
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: qdrant
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60    # wait 60s before scaling up again
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60             # add at most 1 pod per 60s
+    scaleDown:
+      stabilizationWindowSeconds: 300   # wait 5 min before scaling down
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120            # remove at most 1 pod per 2 min
+
+---
+# ── Ingress (UNCHANGED – ALB controlled externally) ───────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: qdrant-ingress-new
+  namespace: qdrant-ns
+  annotations:
+    alb.ingress.kubernetes.io/group.name: qdrant-separate-group
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "15"
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/inbound-cidrs: 10.0.0.0/8
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/load-balancer-name: qdrant-separate-alb
+    alb.ingress.kubernetes.io/scheme: internal
+    alb.ingress.kubernetes.io/security-groups: sg-08860ee51d8fbc936
+    alb.ingress.kubernetes.io/subnets: subnet-06eefbbd247c793b0,subnet-074838b89880009fd
+    alb.ingress.kubernetes.io/success-codes: "200"
+    alb.ingress.kubernetes.io/target-type: ip
+    # ── ADDED: ALB deletion protection ─────────────────────────────────────────
+    # Prevents accidental ALB teardown during a bad deploy or manual mistake.
+    # To delete the ALB intentionally, this annotation must be removed first,
+    # then the ingress deleted, then re-added after re-provisioning.
+    alb.ingress.kubernetes.io/load-balancer-attributes: deletion_protection.enabled=true
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: qdrant-internal
+                port:
+                  number: 80
+
+
+
+
+
+
